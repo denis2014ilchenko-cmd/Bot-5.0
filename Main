@@ -1,6 +1,199 @@
+import base64
 import random
 import requests
 import telebot
 import emoji
 from bs4 import BeautifulSoup
 from telebot import types
+
+# 1. Ваши ключи (после тестов лучше перевыпустить и убрать в .env)
+BOT_TOKEN = "9242577607:AAECQh5oEw685W_qO4npnRyupXOCCK3CJ3w"
+OPENROUTER_API_KEY = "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"
+
+bot = telebot.TeleBot(BOT_TOKEN)
+
+# Собираем все существующие смайлики, кроме флагов
+ALL_EMOJIS = [
+    e for e, data in emoji.EMOJI_DATA.items()
+    if not (0x1F1E6 <= ord(e[0]) <= 0x1F1FF)
+    and "flag" not in data.get("en", "").lower()
+]
+
+RIDDLES = [
+    ("Зимой и летом одним цветом?", "ёлка"),
+    ("Висит груша — нельзя скушать?", "лампочка"),
+    ("Что можно увидеть с закрытыми глазами?", "сон"),
+    ("Чем больше из неё берёшь, тем больше она становится?", "яма"),
+    ("В каком случае достижение предшествует цели, стремлению и успеху?", "в словаре"),
+    ("Что можно приготовить, но нельзя съесть?", "урок"),
+    ("В ХХ веке на Волге жили три человека с одной и той же фамилией — Андреев. Более того, профессия у них была одинаковая. Чтобы различать троих Андреевых, им дали прозвища: Андреев-Бурлак, Андреев-Велизарий и даже Андреев-Ольга. По какому принципу Андреевы получили свои прозвища?", "Андреевы — это три капитана. «Ольга», «Бурлак» и «Велизарий» — названия судов. Каждым из них управлял один из Андреевых."),
+    ("Какое строение давно построено, не разваливается и не требует починки?", "мир"),
+    ("Тело есть, а голова отсутствует. Что это?", "бутылка"),
+]
+
+MEMES_2026 = [
+    "🐶 «Вот такие дела, собачка» — когда дедлайн был вчера.",
+    "🐧 «Пингвин-нигилист» — молча ухожу в горы от своих проблем.",
+    "🤫 «Я тебя могну» — когда код запустился без ошибок.",
+    "🔢 «67 (Сикс-севен)» — никто не понял, но все посмеялись."
+]
+
+MENU_BUTTONS = ["🧮 Калькулятор", "❓ Загадка", "💡 Факт", "🪙 Монетка", "😀 Смайл", "🔥 Мем", "🖼 Распознать фото"]
+
+
+def get_fact():
+    try:
+        url = f"https://factroom.ru{random.randint(1, 500)}/"
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+        resp.raise_for_status()
+        
+        soup = BeautifulSoup(resp.text, "html.parser")
+        facts = [t.get_text(strip=True) for t in soup.find_all(["h2", "h3"]) if len(t.get_text(strip=True)) > 30]
+        
+        if not facts:
+            return "⚠️ Не удалось найти факты на странице, попробуй ещё раз!"
+            
+        return f"💡 {random.choice(facts)}"
+    except Exception as e:
+        print(f"Ошибка парсинга фактов: {e}")
+        return "⚠️ Сайт не ответил, нажми ещё раз!"
+
+
+@bot.message_handler(commands=["start"])
+def start(m):
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=3)
+    kb.add(*MENU_BUTTONS)
+    bot.send_message(m.chat.id, "Выбирай кнопку или просто отправь мне фото 👇", reply_markup=kb)
+
+
+@bot.message_handler(content_types=["photo"])
+def handle_photo(m):
+    print("Получено фото от пользователя!")
+    wait_msg = bot.send_message(m.chat.id, "🔍 Анализирую картинку, подожди пару секунд...")
+    
+    file_info = bot.get_file(m.photo[-1].file_id)
+    downloaded_file = bot.download_file(file_info.file_path)
+    base64_image = base64.b64encode(downloaded_file).decode("utf-8")
+    prompt = m.caption if m.caption else "Подробно опиши на русском языке, что изображено на этой картинке."
+
+    # Список бесплатных моделей с распознаванием фото (бот попробует их по очереди)
+    free_vision_models = [
+        "nvidia/nemotron-3.5-super-vl:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it:free",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "openrouter/free",
+    ]
+
+    last_error = ""
+    for model_name in free_vision_models:
+        try:
+            response = requests.post(
+                url="https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
+                                },
+                            ],
+                        }
+                    ],
+                },
+                timeout=30,
+            )
+
+            if response.status_code == 200:
+                data = response.json()
+                answer = data["choices"][0]["message"]["content"]
+                bot.edit_message_text(answer, chat_id=m.chat.id, message_id=wait_msg.message_id)
+                return  # Успешно ответили, выходим из функции
+            else:
+                last_error = f"Код {response.status_code}: {response.text[:150]}"
+                print(f"Модель {model_name} недоступна ({last_error}), пробую следующую...")
+        except Exception as e:
+            last_error = str(e)
+
+    bot.edit_message_text(
+        f"❌ Все бесплатные модели сейчас временно перегружены. Попробуй через минуту.\nДетали: {last_error}",
+        chat_id=m.chat.id,
+        message_id=wait_msg.message_id,
+    )
+
+
+
+
+@bot.message_handler(func=lambda m: True)
+def menu(m):
+    if not m.text:
+        return
+
+    if m.text == "🧮 Калькулятор":
+        msg = bot.send_message(m.chat.id, "Введи пример (например `15 * 4 + 2`):", parse_mode="Markdown")
+        bot.register_next_step_handler(msg, calc)
+    elif m.text == "❓ Загадка":
+        q, a = random.choice(RIDDLES)
+        msg = bot.send_message(m.chat.id, f"🧩 {q}\n\nНапиши свой ответ:")
+        bot.register_next_step_handler(msg, check_riddle, a)
+    elif m.text == "💡 Факт":
+        bot.send_message(m.chat.id, get_fact())
+    elif m.text == "🪙 Монетка":
+        bot.send_message(m.chat.id, random.choice(["🦅 Орёл!", "🪙 Решка!"]))
+    elif m.text == "😀 Смайл":
+        bot.send_message(m.chat.id, "".join(random.choices(ALL_EMOJIS, k=3)))
+    elif m.text == "🔥 Мем":
+        try:
+            res = requests.get("https://meme-api.com", timeout=4).json()
+            bot.send_photo(m.chat.id, res["url"], caption=f"🔥 {res['title']} (2026)")
+        except Exception:
+            bot.send_message(m.chat.id, random.choice(MEMES_2026))
+    elif m.text == "🖼 Распознать фото":
+        bot.send_message(m.chat.id, "📸 Просто отправь мне любую картинку (можешь добавить подпись с вопросом, например: «Что здесь написано?»).")
+
+
+def check_riddle(m, correct_answer):
+    if not m.text:
+        bot.send_message(m.chat.id, "Пожалуйста, напиши ответ текстом.")
+        return
+
+    if m.text in MENU_BUTTONS:
+        menu(m)
+        return
+
+    user_ans = m.text.strip().lower().replace("е", "ё") if "ё" in correct_answer else m.text.strip().lower()
+    if user_ans == correct_answer.lower():
+        bot.send_message(m.chat.id, "🎉 Правильно! Молодец!")
+    else:
+        bot.send_message(m.chat.id, f"❌ Неверно! Правильный ответ: **{correct_answer.capitalize()}**", parse_mode="Markdown")
+
+
+def calc(m):
+    if not m.text:
+        bot.send_message(m.chat.id, "Пожалуйста, введи пример текстом.")
+        return
+
+    if m.text in MENU_BUTTONS:
+        menu(m)
+        return
+
+    if set(m.text) <= set("0123456789+-*/(). "):
+        try:
+            bot.send_message(m.chat.id, f"✅ Ответ: {eval(m.text)}")
+        except Exception:
+            bot.send_message(m.chat.id, "❌ Ошибка в примере")
+    else:
+        bot.send_message(m.chat.id, "❌ Только цифры и знаки + - * /")
+
+
+if __name__ == "__main__":
+    print("Бот запущен...")
+    bot.infinity_polling()
